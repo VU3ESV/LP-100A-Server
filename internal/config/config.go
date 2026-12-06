@@ -10,6 +10,7 @@ import (
 type Config struct {
 	Serial Serial `toml:"serial"`
 	Server Server `toml:"server"`
+	TCP    TCP    `toml:"tcp"`
 	UI     UI     `toml:"ui"`
 }
 
@@ -24,6 +25,15 @@ type Server struct {
 	HeartbeatMs  int    `toml:"heartbeat_ms"`
 	MaxClients   int    `toml:"max_clients"`
 	AllowControl bool   `toml:"allow_control"`
+}
+
+// TCP is the optional raw-TCP endpoint that speaks the LP-100A's own serial
+// protocol, for applications written to talk to the meter directly. Control
+// bytes from it obey Server.AllowControl, like the WebSocket's.
+type TCP struct {
+	Enabled    bool   `toml:"enabled"`
+	Listen     string `toml:"listen"`
+	MaxClients int    `toml:"max_clients"`
 }
 
 // UI controls which web views are part of the Mode-button cycle. The
@@ -63,6 +73,11 @@ func defaults() Config {
 			HeartbeatMs:  2000,
 			MaxClients:   32,
 			AllowControl: true,
+		},
+		TCP: TCP{
+			Enabled:    false,
+			Listen:     "0.0.0.0:4001",
+			MaxClients: 8,
 		},
 		UI: UI{
 			EnabledViews: []string{"normal", "vector"},
@@ -106,6 +121,14 @@ func (c Config) validate() error {
 	}
 	if c.Server.HeartbeatMs < 200 {
 		return fmt.Errorf("server.heartbeat_ms must be >= 200")
+	}
+	if c.TCP.Enabled {
+		if c.TCP.Listen == "" {
+			return fmt.Errorf("tcp.listen must be set when tcp.enabled = true")
+		}
+		if c.TCP.MaxClients <= 0 {
+			return fmt.Errorf("tcp.max_clients must be > 0")
+		}
 	}
 	if len(c.UI.EnabledViews) == 0 {
 		return fmt.Errorf("ui.enabled_views must list at least one view")

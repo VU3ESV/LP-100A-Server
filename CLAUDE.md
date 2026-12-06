@@ -18,6 +18,7 @@ LP-100A-Server/
 │   ├── config/       # TOML loader with defaults + validation
 │   ├── meter/        # serial port owner, parser, snapshot model + tests
 │   ├── hub/          # WebSocket hub: fan-out, fan-in, heartbeats
+│   ├── rawtcp/       # optional raw-TCP emulation of the meter's serial protocol
 │   └── web/static/   # reference web client (embedded via go:embed)
 ├── deploy/           # build-pi.sh, install.sh, redeploy.sh, systemd unit, udev rule
 └── .support/         # reference material (do not modify)
@@ -83,6 +84,10 @@ The two reference implementations differ in scope:
 
 The LP-100A has no asynchronous push — all telemetry is polled. The server must
 own the polling loop; it must never expose raw serial access to clients.
+The optional raw-TCP emulator (`internal/rawtcp`) keeps to this: it answers
+`P` from `meter.Owner.LastFrame` (the last good frame, verbatim) and passes
+only `A` / `M` / `F` to `Owner.Submit`. Don't widen that whitelist or forward
+bytes to the port.
 
 ### Removed views
 
@@ -120,6 +125,10 @@ The same binary serves both the WebSocket and the embedded web client:
 | `/healthz`       | GET        | Liveness probe (returns `ok\n`)                                        |
 | `/api/config`    | GET        | UI bootstrap: `{views, allow_control}`                                 |
 | `/api/log-level` | GET / POST | Read or change the running server's slog level (`error`/`warn`/`info`/`debug`). In-memory only — restart resets to the value of `-v`. |
+
+With `[tcp] enabled = true` the binary also listens on `tcp.listen`
+(default `0.0.0.0:4001`) for raw-TCP clients that speak the meter's own
+serial protocol; see README "Raw TCP: other applications".
 
 The default log level is **error** so the journal stays quiet on a Pi; pass
 `-v` to start at debug, or flip it at runtime via `/api/log-level` (the web

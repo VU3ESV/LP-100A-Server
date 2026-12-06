@@ -20,6 +20,16 @@ heartbeat_ms  = 2000
 max_clients   = 32
 allow_control = true
 
+[tcp]
+# Optional: speak the LP-100A's own serial protocol over raw TCP, for
+# applications written to talk to the meter directly. Point the application
+# (or a virtual COM port driver in raw-TCP mode, RFC 2217/telnet off) at this
+# address. 'P' is answered with the latest frame; 'A' / 'M' / 'F' obey
+# server.allow_control; every other byte is dropped. No authentication.
+enabled     = false
+listen      = "0.0.0.0:4001"
+max_clients = 8
+
 [ui]
 # Web Mode-button cycle order. The two always-on LP-100A modes:
 #

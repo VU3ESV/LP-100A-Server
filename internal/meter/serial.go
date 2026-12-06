@@ -1,12 +1,14 @@
 package meter
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.bug.st/serial"
@@ -47,6 +49,38 @@ type Owner struct {
 	commands chan Command
 	out      chan<- Snapshot
 	logger   *slog.Logger
+	last     atomic.Pointer[frame]
+}
+
+// frame is one poll response exactly as the meter sent it, from its ';'
+// through its terminator. Never mutated after it is stored.
+type frame struct {
+	raw []byte
+	at  time.Time
+}
+
+// LastFrame returns the most recent poll response that parsed cleanly, byte
+// for byte as the meter sent it, and when it arrived. raw is nil until the
+// first good frame. Callers must not modify raw.
+func (o *Owner) LastFrame() (raw []byte, at time.Time) {
+	f := o.last.Load()
+	if f == nil {
+		return nil, time.Time{}
+	}
+	return f.raw, f.at
+}
+
+// storeFrame keeps line, from its last ';' on, as the frame LastFrame
+// returns. Anything before that ';' is echo or noise the meter's own
+// response never starts with.
+func (o *Owner) storeFrame(line []byte) {
+	i := bytes.LastIndexByte(line, ';')
+	if i < 0 {
+		return
+	}
+	raw := make([]byte, len(line)-i)
+	copy(raw, line[i:])
+	o.last.Store(&frame{raw: raw, at: time.Now()})
 }
 
 func NewOwner(cfg SerialConfig, out chan<- Snapshot, logger *slog.Logger) *Owner {
@@ -164,7 +198,9 @@ func (o *Owner) runOnce(ctx context.Context) error {
 				}
 				line = append(line, buf[:n]...)
 				if i := indexByte(line, '\n'); i >= 0 {
-					line = line[:i]
+					// Keep the terminator: LastFrame replays the frame
+					// verbatim. Parse trims it.
+					line = line[:i+1]
 					break
 				}
 				if len(line) > 200 {
@@ -180,6 +216,7 @@ func (o *Owner) runOnce(ctx context.Context) error {
 				o.logger.Debug("parse error", "err", err, "raw", string(line))
 				continue
 			}
+			o.storeFrame(line)
 			// Per-frame debug trace (visible only with -v). Useful for
 			// correlating wire data against TX state when the meter's
 			// readouts look stuck or wrong.

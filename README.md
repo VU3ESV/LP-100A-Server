@@ -138,6 +138,9 @@ change:
 | `server.listen`             | `0.0.0.0:8088`       | Bind to a LAN IP for safety                      |
 | `server.allow_control`      | `true`               | Set `false` for a read-only port                 |
 | `server.max_clients`        | `32`                 |                                                  |
+| `tcp.enabled`               | `false`              | Raw-TCP meter emulation — see [below](#raw-tcp-other-applications) |
+| `tcp.listen`                | `0.0.0.0:4001`       |                                                  |
+| `tcp.max_clients`           | `8`                  |                                                  |
 | `ui.enabled_views`          | `["normal","vector"]`| Web Mode-button cycle: `normal` (power + SWR) and `vector` (|Z|, phase, R, X). These are the LP-100A's two always-on display modes; the dBm/RL, Direct Input (FS), and Peak-to-Avg views were removed because the meter's serial protocol doesn't always carry usable values for them. |
 
 After editing: `sudo systemctl restart lp100a-server`.
@@ -158,12 +161,104 @@ quiet. Two ways to turn it up:
   ```
   The change is in-memory; a restart resets to whatever `-v` produces.
 
+## Raw TCP: other applications
+
+Some applications (watt-meter panels, loggers) expect to talk to an LP-100A
+directly. With `[tcp] enabled = true` the server also listens on
+`tcp.listen` and speaks the meter's own serial protocol there, so those
+applications can share the meter with the web UI instead of fighting over
+its COM port:
+
+- `P` is answered at once with the meter's latest frame, byte for byte as the
+  meter sent it.
+- `A`, `M` and `F` go through the same command queue as the web UI's buttons
+  (subject to `server.allow_control`), so every client sees the change.
+- Every other byte is dropped. Clients never reach the serial port itself.
+- If the meter stops answering (unplugged, powered off), polls go unanswered
+  after about 3 seconds, as they would from the meter, so the application
+  reports it offline rather than showing a frozen reading.
+
+Pointing an application at it:
+
+- **The application has a TCP / network option:** give it `host:4001`.
+- **It only knows COM ports (Windows):** install a virtual serial port driver
+  that maps a COM port to a TCP *client* connection (for example com0com with
+  hub4com, or HW Virtual Serial Port), set it to `host:4001` in plain/raw TCP
+  mode with RFC 2217 / telnet negotiation off, and pick that COM port in the
+  application. The baud rate setting doesn't matter.
+- **macOS:** use a virtual serial port pair plus a TCP bridge; see
+  [macOS: virtual port pair + SDC COM-Spider](#macos-virtual-port-pair--sdc-com-spider).
+- **Linux:** `socat pty,link=$HOME/lp100a,raw,echo=0 tcp:raspberrypi.local:4001`
+  and point the application at `~/lp100a`. (On macOS, most applications
+  don't list a socat pty among their serial ports.)
+
+Check it from any machine:
+
+```sh
+printf P | nc -w 1 raspberrypi.local 4001
+# ;0000.00,048.5,080.4,3,N8LP  ,2,1,00.8,1.00
+```
+
+The reply is one frame exactly as the meter sent it: 43 bytes, with no line
+ending.
+
+### macOS: virtual port pair + SDC COM-Spider
+
+Tested with SDR Workbench polling the meter at about 10 Hz. It takes two
+tools, because neither does the whole job alone:
+
+- **[Virtual Serial Port Controller](https://apps.apple.com/us/app/virtual-serial-port-controller/id6742438113)**
+  (Mac App Store; the app is named VSPClient) creates linked pairs of virtual
+  ports that applications see as ordinary serial ports (`/dev/cu.vspN`). Its
+  own TCP feature only *listens* for TCP clients, so it can't connect to this
+  server, which listens too.
+- **COM-Spider**, a module of [SDC](https://www.lw-sdc.com) (Software Defined
+  Connectors, by UT4LW), connects one end of the pair to the server as a TCP
+  client.
+
+```
+application ─► /dev/cu.vsp4 ══ virtual pair ══ /dev/cu.vsp3 ◄─ SDC COM-Spider ─TCP─► Pi :4001
+```
+
+1. **VSPClient:** create two ports and link them (here `vsp3` ↔ `vsp4`),
+   115200 8N1.
+2. **SDC → COM Spider:** add two ports with **[+]** and set them up as below,
+   then press **Start**:
+
+   |                 | Port A    | Port B                       |
+   |-----------------|-----------|------------------------------|
+   | Port list       | `cu.vsp3` | **TCP-C**                    |
+   | Host / Port     | —         | the Pi's address, `4001`     |
+   | Send Data to    | ☑ Port B  | ☑ Port A                     |
+   | Send DTR/RTS to | ☐         | ☐                            |
+   | as Server       | off       | off                          |
+   | Filter          | empty     | empty                        |
+
+3. **Application:** pick `/dev/cu.vsp4` as the LP-100A port, 115200 8N1.
+
+Things that trip this up:
+
+- **The port type comes from the port list.** Port B must say **TCP-C**.
+  Filling in Host and Port while the list says *N/A* leaves the port with
+  nothing to connect: its icon stays red and the server sees no client.
+- **«as Server» is not a TCP server.** It makes a port send replies only to
+  the port that asked, instead of to every port under *Send Data to*. With
+  one application it changes nothing; leave it off.
+- **Leave DTR/RTS unticked.** SDC carries DTR/RTS changes over its TCP links;
+  the meter's protocol doesn't use them.
+- **Check the link** on the Pi: `ss -tn '( sport = :4001 )'` should list the
+  Mac's address. If it doesn't, the problem is on the SDC side.
+
 ## Security
 
 **There is no authentication.** Anyone with network access to the listen
 address can read telemetry and issue control commands. This is intentional for
 LAN-only deployment. For remote access use a VPN (Tailscale, WireGuard) and
 keep the listen address bound to the VPN interface or `127.0.0.1`.
+
+**The raw TCP port** (when enabled) has no authentication either and does
+not go through a reverse proxy. Bind `tcp.listen` to a LAN or VPN address;
+`server.allow_control = false` makes it read-only too.
 
 **Browser origin check.** `/ws` refuses a WebSocket upgrade whose `Origin`
 header names a different host:port than the request, so a web page on
@@ -206,6 +301,7 @@ echo '{"type":"command","id":"1","action":"mode_step"}' | websocat ws://raspberr
 │   ├── config/                   # TOML loader with defaults + validation
 │   ├── meter/                    # serial port owner, parser, snapshot model
 │   ├── hub/                      # WebSocket hub: fan-out, fan-in, heartbeats
+│   ├── rawtcp/                   # optional raw-TCP LP-100A protocol emulation
 │   └── web/static/index.html     # reference web client (embedded via go:embed)
 ├── deploy/
 │   ├── config.example.toml
