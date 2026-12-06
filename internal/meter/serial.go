@@ -50,7 +50,37 @@ type Owner struct {
 	out      chan<- Snapshot
 	logger   *slog.Logger
 	last     atomic.Pointer[frame]
+
+	// Set by NewOwner; tests shorten the timings and fake the port.
+	open         func(name string, mode *serial.Mode) (serial.Port, error)
+	silenceAfter time.Duration // reopen a port that gives no byte this long
+	silenceMax   time.Duration // cap of the doubling while silence lasts
+	retryFirst   time.Duration // wait after a real error (open or read)
+	retryMax     time.Duration
+
+	// Used only by the Run goroutine.
+	silenceLimit time.Duration // silenceAfter, doubled while the meter stays silent
+	silentLogged bool          // the current silence has been logged
 }
+
+// Silence recovery. Under transmit RF the meter's USB-serial adapter can
+// stop its read URB (Linux "usb_serial_generic_read_bulk_callback - urb
+// stopped: -32", 2026-12-06). The port stays open, the polls still go out,
+// and every read just times out empty, with no error, so without a check
+// the server polls a deaf port for ever. A port that gives no byte for
+// silenceAfter is therefore closed and opened again at once, which starts
+// the read again. A meter that is switched off is silent too, so the limit
+// doubles while silence lasts, up to silenceMax. The port stays open in
+// between, so a meter switched back on is read at the next poll.
+const (
+	defaultSilenceAfter = 2 * time.Second // 20 missed polls at 100 ms
+	defaultSilenceMax   = 60 * time.Second
+	defaultRetryFirst   = time.Second
+	defaultRetryMax     = 30 * time.Second
+)
+
+// errSilent ends a session whose port went quiet; Run reopens at once.
+var errSilent = errors.New("no reply from the meter")
 
 // frame is one poll response exactly as the meter sent it, from its ';'
 // through its terminator. Never mutated after it is stored.
@@ -85,10 +115,16 @@ func (o *Owner) storeFrame(line []byte) {
 
 func NewOwner(cfg SerialConfig, out chan<- Snapshot, logger *slog.Logger) *Owner {
 	return &Owner{
-		cfg:      cfg,
-		commands: make(chan Command, 16),
-		out:      out,
-		logger:   logger,
+		cfg:          cfg,
+		commands:     make(chan Command, 16),
+		out:          out,
+		logger:       logger,
+		open:         serial.Open,
+		silenceAfter: defaultSilenceAfter,
+		silenceMax:   defaultSilenceMax,
+		retryFirst:   defaultRetryFirst,
+		retryMax:     defaultRetryMax,
+		silenceLimit: defaultSilenceAfter,
 	}
 }
 
@@ -103,38 +139,68 @@ func (o *Owner) Submit(c Command) bool {
 	}
 }
 
-// Run loops forever, opening the port and polling, reopening on error with
-// exponential backoff. Returns only when ctx is cancelled.
+// Run loops forever, opening the port and polling. A port that goes silent
+// is reopened at once (see errSilent); after a real error it waits, with
+// exponential backoff that starts over once the meter has answered again.
+// Returns only when ctx is cancelled.
 func (o *Owner) Run(ctx context.Context) {
-	backoff := time.Second
-	const maxBackoff = 30 * time.Second
+	retry := o.retryFirst
 	for {
-		err := o.runOnce(ctx)
+		heard, err := o.runOnce(ctx)
 		if ctx.Err() != nil {
 			return
 		}
+		if errors.Is(err, errSilent) {
+			continue // runOnce logged it
+		}
+		if heard {
+			retry = o.retryFirst
+		}
 		if err != nil {
-			o.logger.Warn("serial loop ended", "err", err, "retry_in", backoff)
+			o.logger.Warn("serial loop ended", "err", err, "retry_in", retry)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(backoff):
+		case <-time.After(retry):
 		}
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
-		}
+		retry = min(retry*2, o.retryMax)
 	}
 }
 
-func (o *Owner) runOnce(ctx context.Context) error {
+// noteHeard runs at the first byte from a freshly opened port.
+func (o *Owner) noteHeard() {
+	if o.silentLogged {
+		o.logger.Info("meter replying again")
+	}
+	o.silentLogged = false
+	o.silenceLimit = o.silenceAfter
+}
+
+// noteSilent runs when a port has given no byte for silenceLimit. It logs
+// once per silence, at error level so the default level shows it.
+func (o *Owner) noteSilent(port string, silent time.Duration) {
+	if !o.silentLogged {
+		o.silentLogged = true
+		o.logger.Error("no reply from the meter; reopening the serial port in case "+
+			"the USB read stalled (normal while the meter is off; it keeps retrying)",
+			"port", port, "silent_for", silent.Round(100*time.Millisecond))
+	} else {
+		o.logger.Debug("meter still silent; reopening the serial port again",
+			"port", port, "silent_for", silent.Round(100*time.Millisecond))
+	}
+	o.silenceLimit = min(o.silenceLimit*2, o.silenceMax)
+}
+
+// runOnce holds one open port until an error, a silence or ctx ends it.
+// heard reports whether the meter sent any byte on this port.
+func (o *Owner) runOnce(ctx context.Context) (heard bool, err error) {
 	portName := o.cfg.Port
 	if portName == "" || portName == "auto" {
 		var err error
 		portName, err = autoDetectPort()
 		if err != nil {
-			return fmt.Errorf("autodetect: %w", err)
+			return false, fmt.Errorf("autodetect: %w", err)
 		}
 	}
 
@@ -144,9 +210,9 @@ func (o *Owner) runOnce(ctx context.Context) error {
 		Parity:   serial.NoParity,
 		StopBits: serial.OneStopBit,
 	}
-	port, err := serial.Open(portName, mode)
+	port, err := o.open(portName, mode)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", portName, err)
+		return false, fmt.Errorf("open %s: %w", portName, err)
 	}
 	defer port.Close()
 
@@ -155,9 +221,10 @@ func (o *Owner) runOnce(ctx context.Context) error {
 	// end-of-frame, mirroring the Node-RED reference's "newline":"50" config.
 	const readTimeout = 30 * time.Millisecond
 	if err := port.SetReadTimeout(readTimeout); err != nil {
-		return fmt.Errorf("set read timeout: %w", err)
+		return false, fmt.Errorf("set read timeout: %w", err)
 	}
 	o.logger.Info("serial open", "port", portName, "baud", o.cfg.Baud)
+	lastByte := time.Now() // silence counts from the open
 
 	ticker := time.NewTicker(o.cfg.PollInterval)
 	defer ticker.Stop()
@@ -168,16 +235,16 @@ func (o *Owner) runOnce(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return heard, nil
 		case <-ticker.C:
 			if err := o.drainCommands(port); err != nil {
-				return err
+				return heard, err
 			}
 			// Single-byte 'P' poll, matching the Node-RED reference flow
 			// that's known to work with this meter's firmware. Don't
 			// "improve" this without testing on real hardware first.
 			if _, err := port.Write([]byte{'P'}); err != nil {
-				return fmt.Errorf("write poll: %w", err)
+				return heard, fmt.Errorf("write poll: %w", err)
 			}
 			line = line[:0]
 			frameDeadline := time.Now().Add(o.cfg.PollInterval - 10*time.Millisecond)
@@ -187,7 +254,14 @@ func (o *Owner) runOnce(ctx context.Context) error {
 			for {
 				n, err := port.Read(buf)
 				if err != nil {
-					return fmt.Errorf("read: %w", err)
+					return heard, fmt.Errorf("read: %w", err)
+				}
+				if n > 0 {
+					lastByte = time.Now()
+					if !heard {
+						heard = true
+						o.noteHeard()
+					}
 				}
 				if n == 0 {
 					// Idle gap: end-of-frame if we have data, else still waiting.
@@ -207,6 +281,10 @@ func (o *Owner) runOnce(ctx context.Context) error {
 					line = line[:0]
 					break
 				}
+			}
+			if silent := time.Since(lastByte); silent >= o.silenceLimit {
+				o.noteSilent(portName, silent)
+				return heard, errSilent
 			}
 			if len(line) == 0 {
 				continue
@@ -232,7 +310,7 @@ func (o *Owner) runOnce(ctx context.Context) error {
 			select {
 			case o.out <- snap:
 			case <-ctx.Done():
-				return nil
+				return heard, nil
 			default:
 				// Hub is slow; drop this sample. Next poll will replace it.
 			}
