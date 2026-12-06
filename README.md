@@ -161,6 +161,25 @@ quiet. Two ways to turn it up:
   ```
   The change is in-memory; a restart resets to whatever `-v` produces.
 
+### Serial port recovery
+
+The server reopens the meter's port by itself:
+
+- **After an error** (adapter unplugged, a read or write fails) it retries
+  after 1 s, doubling up to 30 s. The delay starts over once the meter has
+  answered again.
+- **After 2 s of silence** (20 missed polls) it closes the port and opens it
+  again at once. This recovers a USB read that stalled under transmit RF
+  (kernel `usb_serial_generic_read_bulk_callback - urb stopped: -32`). In
+  that state the port stays open and the polls still go out, but no reply
+  arrives and no error is reported. A switched-off meter is silent too, so
+  while the silence lasts the limit doubles up to 60 s. The port stays open
+  in between, so a meter switched back on is read at the next poll.
+
+A silence is logged once, at **error** level so the default journal shows it:
+`no reply from the meter; reopening the serial port …`. The recovery is
+logged at info: `meter replying again`.
+
 ## Raw TCP: other applications
 
 Some applications (watt-meter panels, loggers) expect to talk to an LP-100A

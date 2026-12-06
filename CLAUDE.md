@@ -84,6 +84,9 @@ The two reference implementations differ in scope:
 
 The LP-100A has no asynchronous push — all telemetry is polled. The server must
 own the polling loop; it must never expose raw serial access to clients.
+A port that gives no byte for 2 s is closed and reopened (`meter/serial.go`,
+"Silence recovery"): a USB read that stalls under RF returns empty reads with
+no error, so an error-only reopen would leave the server deaf. Keep it.
 The optional raw-TCP emulator (`internal/rawtcp`) keeps to this: it answers
 `P` from `meter.Owner.LastFrame` (the last good frame, verbatim) and passes
 only `A` / `M` / `F` to `Owner.Submit`. Don't widen that whitelist or forward
