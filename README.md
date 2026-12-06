@@ -186,15 +186,68 @@ Pointing an application at it:
   hub4com, or HW Virtual Serial Port), set it to `host:4001` in plain/raw TCP
   mode with RFC 2217 / telnet negotiation off, and pick that COM port in the
   application. The baud rate setting doesn't matter.
-- **Linux / macOS:** `socat pty,link=$HOME/lp100a,raw,echo=0 tcp:raspberrypi.local:4001`
-  and point the application at `~/lp100a`.
+- **macOS:** use a virtual serial port pair plus a TCP bridge; see
+  [macOS: virtual port pair + SDC COM-Spider](#macos-virtual-port-pair--sdc-com-spider).
+- **Linux:** `socat pty,link=$HOME/lp100a,raw,echo=0 tcp:raspberrypi.local:4001`
+  and point the application at `~/lp100a`. (On macOS, most applications
+  don't list a socat pty among their serial ports.)
 
 Check it from any machine:
 
 ```sh
 printf P | nc -w 1 raspberrypi.local 4001
-# ;1457.00,49.3,005.0,2,N8LP  ,0,2,61.6,1.02    (one frame, as the meter sent it)
+# ;0000.00,048.5,080.4,3,N8LP  ,2,1,00.8,1.00
 ```
+
+The reply is one frame exactly as the meter sent it: 43 bytes, with no line
+ending.
+
+### macOS: virtual port pair + SDC COM-Spider
+
+Tested with SDR Workbench polling the meter at about 10 Hz. It takes two
+tools, because neither does the whole job alone:
+
+- **[Virtual Serial Port Controller](https://apps.apple.com/us/app/virtual-serial-port-controller/id6742438113)**
+  (Mac App Store; the app is named VSPClient) creates linked pairs of virtual
+  ports that applications see as ordinary serial ports (`/dev/cu.vspN`). Its
+  own TCP feature only *listens* for TCP clients, so it can't connect to this
+  server, which listens too.
+- **COM-Spider**, a module of [SDC](https://www.lw-sdc.com) (Software Defined
+  Connectors, by UT4LW), connects one end of the pair to the server as a TCP
+  client.
+
+```
+application ─► /dev/cu.vsp4 ══ virtual pair ══ /dev/cu.vsp3 ◄─ SDC COM-Spider ─TCP─► Pi :4001
+```
+
+1. **VSPClient:** create two ports and link them (here `vsp3` ↔ `vsp4`),
+   115200 8N1.
+2. **SDC → COM Spider:** add two ports with **[+]** and set them up as below,
+   then press **Start**:
+
+   |                 | Port A    | Port B                       |
+   |-----------------|-----------|------------------------------|
+   | Port list       | `cu.vsp3` | **TCP-C**                    |
+   | Host / Port     | —         | the Pi's address, `4001`     |
+   | Send Data to    | ☑ Port B  | ☑ Port A                     |
+   | Send DTR/RTS to | ☐         | ☐                            |
+   | as Server       | off       | off                          |
+   | Filter          | empty     | empty                        |
+
+3. **Application:** pick `/dev/cu.vsp4` as the LP-100A port, 115200 8N1.
+
+Things that trip this up:
+
+- **The port type comes from the port list.** Port B must say **TCP-C**.
+  Filling in Host and Port while the list says *N/A* leaves the port with
+  nothing to connect: its icon stays red and the server sees no client.
+- **«as Server» is not a TCP server.** It makes a port send replies only to
+  the port that asked, instead of to every port under *Send Data to*. With
+  one application it changes nothing; leave it off.
+- **Leave DTR/RTS unticked.** SDC carries DTR/RTS changes over its TCP links;
+  the meter's protocol doesn't use them.
+- **Check the link** on the Pi: `ss -tn '( sport = :4001 )'` should list the
+  Mac's address. If it doesn't, the problem is on the SDC side.
 
 ## Security
 
