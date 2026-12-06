@@ -16,6 +16,7 @@ import (
 	"lp100a-server/internal/config"
 	"lp100a-server/internal/hub"
 	"lp100a-server/internal/meter"
+	"lp100a-server/internal/rawtcp"
 	"lp100a-server/internal/web"
 )
 
@@ -45,6 +46,8 @@ func main() {
 		"baud", cfg.Serial.Baud,
 		"poll_ms", cfg.Serial.PollIntervalMs,
 		"listen", cfg.Server.Listen,
+		"tcp_enabled", cfg.TCP.Enabled,
+		"tcp_listen", cfg.TCP.Listen,
 	)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -117,6 +120,24 @@ func main() {
 
 	go owner.Run(ctx)
 	go h.Run(ctx)
+
+	if cfg.TCP.Enabled {
+		poll := time.Duration(cfg.Serial.PollIntervalMs) * time.Millisecond
+		ts := rawtcp.New(owner, rawtcp.Options{
+			Listen:       cfg.TCP.Listen,
+			MaxClients:   cfg.TCP.MaxClients,
+			AllowControl: cfg.Server.AllowControl,
+			// Generous: a burst of queued commands pauses polling for
+			// 200 ms apiece (meter.Owner.drainCommands).
+			StaleAfter: max(3*time.Second, 5*poll),
+		}, logger)
+		go func() {
+			if err := ts.ListenAndServe(ctx); err != nil {
+				logger.Error("raw tcp server", "err", err)
+				cancel()
+			}
+		}()
+	}
 
 	go func() {
 		logger.Info("http listening", "addr", cfg.Server.Listen)

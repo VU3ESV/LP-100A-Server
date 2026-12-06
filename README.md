@@ -138,6 +138,9 @@ change:
 | `server.listen`             | `0.0.0.0:8088`       | Bind to a LAN IP for safety                      |
 | `server.allow_control`      | `true`               | Set `false` for a read-only port                 |
 | `server.max_clients`        | `32`                 |                                                  |
+| `tcp.enabled`               | `false`              | Raw-TCP meter emulation — see [below](#raw-tcp-other-applications) |
+| `tcp.listen`                | `0.0.0.0:4001`       |                                                  |
+| `tcp.max_clients`           | `8`                  |                                                  |
 | `ui.enabled_views`          | `["normal","vector"]`| Web Mode-button cycle: `normal` (power + SWR) and `vector` (|Z|, phase, R, X). These are the LP-100A's two always-on display modes; the dBm/RL, Direct Input (FS), and Peak-to-Avg views were removed because the meter's serial protocol doesn't always carry usable values for them. |
 
 After editing: `sudo systemctl restart lp100a-server`.
@@ -158,12 +161,51 @@ quiet. Two ways to turn it up:
   ```
   The change is in-memory; a restart resets to whatever `-v` produces.
 
+## Raw TCP: other applications
+
+Some applications (watt-meter panels, loggers) expect to talk to an LP-100A
+directly. With `[tcp] enabled = true` the server also listens on
+`tcp.listen` and speaks the meter's own serial protocol there, so those
+applications can share the meter with the web UI instead of fighting over
+its COM port:
+
+- `P` is answered at once with the meter's latest frame, byte for byte as the
+  meter sent it.
+- `A`, `M` and `F` go through the same command queue as the web UI's buttons
+  (subject to `server.allow_control`), so every client sees the change.
+- Every other byte is dropped. Clients never reach the serial port itself.
+- If the meter stops answering (unplugged, powered off), polls go unanswered
+  after about 3 seconds, as they would from the meter, so the application
+  reports it offline rather than showing a frozen reading.
+
+Pointing an application at it:
+
+- **The application has a TCP / network option:** give it `host:4001`.
+- **It only knows COM ports (Windows):** install a virtual serial port driver
+  that maps a COM port to a TCP *client* connection (for example com0com with
+  hub4com, or HW Virtual Serial Port), set it to `host:4001` in plain/raw TCP
+  mode with RFC 2217 / telnet negotiation off, and pick that COM port in the
+  application. The baud rate setting doesn't matter.
+- **Linux / macOS:** `socat pty,link=$HOME/lp100a,raw,echo=0 tcp:raspberrypi.local:4001`
+  and point the application at `~/lp100a`.
+
+Check it from any machine:
+
+```sh
+printf P | nc -w 1 raspberrypi.local 4001
+# ;1457.00,49.3,005.0,2,N8LP  ,0,2,61.6,1.02    (one frame, as the meter sent it)
+```
+
 ## Security
 
 **There is no authentication.** Anyone with network access to the listen
 address can read telemetry and issue control commands. This is intentional for
 LAN-only deployment. For remote access use a VPN (Tailscale, WireGuard) and
 keep the listen address bound to the VPN interface or `127.0.0.1`.
+
+**The raw TCP port** (when enabled) has no authentication either and does
+not go through a reverse proxy. Bind `tcp.listen` to a LAN or VPN address;
+`server.allow_control = false` makes it read-only too.
 
 **Browser origin check.** `/ws` refuses a WebSocket upgrade whose `Origin`
 header names a different host:port than the request, so a web page on
@@ -206,6 +248,7 @@ echo '{"type":"command","id":"1","action":"mode_step"}' | websocat ws://raspberr
 │   ├── config/                   # TOML loader with defaults + validation
 │   ├── meter/                    # serial port owner, parser, snapshot model
 │   ├── hub/                      # WebSocket hub: fan-out, fan-in, heartbeats
+│   ├── rawtcp/                   # optional raw-TCP LP-100A protocol emulation
 │   └── web/static/index.html     # reference web client (embedded via go:embed)
 ├── deploy/
 │   ├── config.example.toml
